@@ -767,10 +767,6 @@ body.theme-dark .deep-research-trigger:not(.is-active) {
   cursor: not-allowed;
 }
 
-#deepResearchShelf {
-  display: none !important;
-}
-
 body:not(.sidebar-collapsed) #sidebar {
   transform: translateX(0);
 }

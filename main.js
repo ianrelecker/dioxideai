@@ -12,6 +12,20 @@ const { marked } = require('marked');
 const sanitizeHtml = require('sanitize-html');
 const { autoUpdater } = require('electron-updater');
 const os = require('os');
+const {
+  buildBaseSystemPrompt,
+  canRunSupplementalSearch,
+  cancelRequestControl,
+  clampSearchLimit,
+  createRequestControl,
+  extractDirectiveQuery,
+  isAnalyticsConsentCurrent,
+  isAbortError,
+  releaseRequestControl,
+  replaceRequestController,
+  shouldStartWebSearch,
+  updateAttachmentsTransaction,
+} = require('./app-helpers');
 
 const isDevelopment = !app.isPackaged;
 
@@ -32,7 +46,7 @@ const DEFAULT_SETTINGS = {
   searchResultLimit: 10,
   theme: 'system',
   showTutorial: true,
-  shareAnalytics: true,
+  shareAnalytics: false,
   ollamaEndpoint: 'http://localhost:11434',
   analyticsDeviceId: null,
   useOpenAICompatibleEndpoint: false,
@@ -58,7 +72,8 @@ let lastConnectivityStatus = true;
 const ANALYTICS_CONFIG_FILENAME = 'config/analytics-key.json';
 let analyticsClient = null;
 let analyticsClientInitPromise = null;
-let analyticsOptOut = false;
+let analyticsOptOut = true;
+let analyticsConsentEpoch = 0;
 let analyticsDeviceId = null;
 let analyticsDeviceIdPromise = null;
 let analyticsApiKey = null;
@@ -114,17 +129,18 @@ async function chatCompletion(model, messages, options = {}, effectiveSettingsOv
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: options.signal,
     },
     timeoutMs
   );
 
   if (!response.ok) {
-    const errorText = await response.text().catch(() => '');
+    const errorText = await readResponseBody(response, 'text', options.signal).catch(() => '');
     const sourceLabel = usingChatCompat ? 'ChatGPT-compatible chat' : 'Ollama chat';
     throw new Error(`${sourceLabel} failed (HTTP ${response.status})${errorText ? ` – ${errorText.slice(0, 200)}` : ''}`);
   }
 
-  const data = await response.json();
+  const data = await readResponseBody(response, 'json', options.signal);
   const firstChoice = Array.isArray(data?.choices) ? data.choices[0] : null;
   let content = '';
   if (typeof data?.message?.content === 'string') {
@@ -196,6 +212,7 @@ async function synthesizeDeepResearchDraft({
   findings,
   priorDraft = '',
   reflection = '',
+  signal,
 }) {
   if (!model || !Array.isArray(findings) || !findings.length) {
     return '';
@@ -227,11 +244,11 @@ async function synthesizeDeepResearchDraft({
     { role: 'user', content: lines.join('\n') },
   ];
 
-  const result = await chatCompletion(model, messages, { timeoutMs: 25000 });
+  const result = await chatCompletion(model, messages, { timeoutMs: 25000, signal });
   return result.content || '';
 }
 
-async function evaluateDeepResearchDraft({ model, topic, draft }) {
+async function evaluateDeepResearchDraft({ model, topic, draft, signal }) {
   if (!model || !draft) {
     return null;
   }
@@ -250,7 +267,7 @@ async function evaluateDeepResearchDraft({ model, topic, draft }) {
     },
   ];
 
-  const result = await chatCompletion(model, messages, { timeoutMs: 20000 });
+  const result = await chatCompletion(model, messages, { timeoutMs: 20000, signal });
   const parsed = extractJsonObjectFromText(result.content);
   if (!parsed) {
     return null;
@@ -390,6 +407,7 @@ async function ensureAnalyticsClient() {
 }
 
 async function setAnalyticsOptOut(optOut) {
+  const consentEpoch = ++analyticsConsentEpoch;
   analyticsOptOut = Boolean(optOut);
   if (analyticsOptOut) {
     if (analyticsClient?.setOptOut) {
@@ -399,10 +417,13 @@ async function setAnalyticsOptOut(optOut) {
   }
 
   const client = await ensureAnalyticsClient();
-  if (client?.setOptOut) {
+  if (isAnalyticsConsentCurrent(consentEpoch, analyticsConsentEpoch, analyticsOptOut) && client?.setOptOut) {
     client.setOptOut(false);
   }
-  return { initialized: Boolean(client), optedOut: analyticsOptOut || !client };
+  return {
+    initialized: Boolean(client),
+    optedOut: !isAnalyticsConsentCurrent(consentEpoch, analyticsConsentEpoch, analyticsOptOut) || !client,
+  };
 }
 
 async function ensureAnalyticsDeviceId() {
@@ -458,8 +479,13 @@ async function trackAnalyticsEventMain(name, props = {}) {
   if (analyticsOptOut || !name) {
     return false;
   }
+  const consentEpoch = analyticsConsentEpoch;
   const client = await ensureAnalyticsClient();
-  if (!client || typeof client.track !== 'function') {
+  if (
+    !isAnalyticsConsentCurrent(consentEpoch, analyticsConsentEpoch, analyticsOptOut) ||
+    !client ||
+    typeof client.track !== 'function'
+  ) {
     return false;
   }
   try {
@@ -471,6 +497,10 @@ async function trackAnalyticsEventMain(name, props = {}) {
       }
     } catch (deviceErr) {
       console.error('Failed to resolve analytics device id:', deviceErr);
+    }
+
+    if (!isAnalyticsConsentCurrent(consentEpoch, analyticsConsentEpoch, analyticsOptOut)) {
+      return false;
     }
 
     const result = client.track({
@@ -851,10 +881,8 @@ ipcMain.handle('cancel-ollama', async (_event, { requestId }) => {
     return { success: false };
   }
 
-  const controller = activeRequests.get(requestId);
-  if (controller) {
-    controller.abort();
-    activeRequests.delete(requestId);
+  const control = activeRequests.get(requestId);
+  if (cancelRequestControl(control)) {
     return { success: true };
   }
 
@@ -942,8 +970,7 @@ ipcMain.handle('analytics-init', async (_event, rawOptions = {}) => {
   const apiKey = getAnalyticsApiKey();
   if (!apiKey) {
     analyticsClient = null;
-    analyticsOptOut = true;
-    return { initialized: false, optedOut: true };
+    return setAnalyticsOptOut(true);
   }
   const optOut = Boolean(rawOptions?.optOut);
   return setAnalyticsOptOut(optOut);
@@ -974,10 +1001,9 @@ ipcMain.handle('set-chat-attachments', async (_event, { chatId, attachments = []
   }
 
   const sanitized = sanitizeStoredAttachments(attachments);
-  chat.attachments = sanitized;
 
   try {
-    await persistChats();
+    await updateAttachmentsTransaction(chat, sanitized, persistChats);
   } catch (err) {
     console.error('Failed to persist chat attachments:', err);
     return { success: false, error: err?.message || 'Unable to save attachments.' };
@@ -1160,8 +1186,6 @@ ipcMain.handle('pick-local-files', async (_event, rawOptions = {}) => {
 });
 
 ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
-  await ensureSettingsLoaded();
-  await ensureChatsLoaded();
   const options = typeof rawOptions === 'object' && rawOptions !== null ? rawOptions : {};
   const rawTopic = typeof options.topic === 'string' ? options.topic.trim() : '';
   let topic = rawTopic;
@@ -1170,11 +1194,23 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
     return { error: 'A topic or question is required for deep research.' };
   }
 
+  const requestId = options.requestId || randomUUID();
+  const requestControl = createRequestControl(activeRequests, requestId);
+  const signal = requestControl.controller.signal;
+  try {
+    await ensureSettingsLoaded();
+    await ensureChatsLoaded();
+  } catch (err) {
+    releaseRequestControl(activeRequests, requestId, requestControl);
+    throw err;
+  }
+
   const chatId = options.chatId || null;
   const iterations = clampDeepResearchIterations(options.iterations);
-  const requestId = options.requestId || randomUUID();
+  const effectiveSettings = getEffectiveSettings();
   const resultLimit = clampSearchLimit(
-    options.resultLimit !== undefined ? Number(options.resultLimit) : DEFAULT_SETTINGS.searchResultLimit
+    options.resultLimit !== undefined ? Number(options.resultLimit) : effectiveSettings.searchResultLimit,
+    DEFAULT_SETTINGS.searchResultLimit
   );
   let primaryGoal =
     typeof options.initialGoal === 'string' && options.initialGoal.trim() ? options.initialGoal.trim() : '';
@@ -1237,7 +1273,10 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
   };
 
   try {
-    const online = await hasNetworkConnectivity();
+    const online = await hasNetworkConnectivity(undefined, undefined, signal);
+    if (requestControl.cancelled) {
+      throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    }
     if (!online) {
       const offlineError = 'No network connection detected. Unable to run deep research.';
       sendProgress({ stage: 'error', message: offlineError });
@@ -1275,8 +1314,12 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
           limit: resultLimit,
           timeoutMs: 7000,
           pageTimeoutMs: 5000,
+          signal,
         });
       } catch (err) {
+        if (isAbortError(err)) {
+          throw err;
+        }
         console.error('Deep research search failed:', err);
         const errorMessage = err?.message || 'Search failed.';
         timeline.push({
@@ -1350,6 +1393,7 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
             timeline,
             existingQueries: seedQueries,
             maxSuggestions: 2,
+            signal,
           });
           if (Array.isArray(modelQueries) && modelQueries.length) {
             modelQueries.forEach((candidate) => enqueueQuery(candidate));
@@ -1361,6 +1405,9 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
             });
           }
         } catch (suggestErr) {
+          if (isAbortError(suggestErr)) {
+            throw suggestErr;
+          }
           console.error('Model query suggestion failed:', suggestErr);
         }
       }
@@ -1391,6 +1438,7 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
             findings: freshEntries,
             priorDraft: finalDraftAnswer,
             reflection: timelineEntry?.review || '',
+            signal,
           });
 
           if (draft) {
@@ -1414,6 +1462,7 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
               model: modelForResearch,
               topic,
               draft,
+              signal,
             });
 
             if (evaluation) {
@@ -1437,6 +1486,9 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
             }
           }
         } catch (draftErr) {
+          if (isAbortError(draftErr)) {
+            throw draftErr;
+          }
           console.error('Deep research drafting failed:', draftErr);
           sendProgress({
             stage: 'model-error',
@@ -1479,10 +1531,17 @@ ipcMain.handle('deep-research', async (event, rawOptions = {}) => {
       timeline,
     };
   } catch (err) {
+    if (isAbortError(err) || requestControl.cancelled) {
+      const message = 'Deep research canceled.';
+      sendProgress({ stage: 'error', message });
+      return { requestId, aborted: true };
+    }
     console.error('Deep research failed:', err);
     const message = err?.message || 'Deep research failed.';
     sendProgress({ stage: 'error', message });
     return { error: message };
+  } finally {
+    releaseRequestControl(activeRequests, requestId, requestControl);
   }
 });
 
@@ -1494,13 +1553,11 @@ ipcMain.handle('ask-ollama', async (
     return { chatId, error: 'Prompt is empty' };
   }
 
-  await ensureChatsLoaded();
-  await ensureSettingsLoaded();
-
-  const controller = new AbortController();
-  if (requestId) {
-    activeRequests.set(requestId, controller);
-  }
+  const requestControl = createRequestControl(activeRequests, requestId);
+  let controller = requestControl.controller;
+  try {
+    await ensureChatsLoaded();
+    await ensureSettingsLoaded();
 
   const normalizedUserLinks = Array.from(new Set((userLinks || []).map((link) => String(link).trim()).filter(Boolean)));
 
@@ -1521,6 +1578,20 @@ ipcMain.handle('ask-ollama', async (
 
   const now = new Date().toISOString();
   const historyMessages = chat.messages.map(({ role, content }) => ({ role, content }));
+  chat.messages.push({
+    id: randomUUID(),
+    role: 'user',
+    content: prompt,
+    createdAt: now,
+  });
+  if (!chat.title || chat.title === 'New Chat') {
+    chat.title = prompt.length > 60 ? `${prompt.slice(0, 60)}…` : prompt;
+  }
+  try {
+    await persistChats();
+  } catch (err) {
+    console.error('Failed to persist user prompt:', err);
+  }
   const initialGoal = chat.initialUserPrompt ? String(chat.initialUserPrompt).trim() : '';
   const assistantTurns = countAssistantTurns(chat);
   const webContextTurns = countWebContextTurns(chat);
@@ -1559,12 +1630,6 @@ ipcMain.handle('ask-ollama', async (
       searchPlan.queries = [fallbackQuery.trim()];
     }
   }
-  searchPlan.disabled = false;
-  searchPlan.shouldSearch = true;
-  if (!searchPlan.message) {
-    searchPlan.message = 'Gathering fresh web context for this request.';
-  }
-
   const conversationFirst =
     !searchPlan.shouldSearch && !searchPlan.disabled && conversationAnalysis.confidence >= 0.65;
 
@@ -1588,7 +1653,7 @@ ipcMain.handle('ask-ollama', async (
   let totalChars = 0;
   let totalTokens = 0;
 
-  let allowSearch = !searchPlan.disabled && searchPlan.queries.length > 0;
+  let allowSearch = searchPlan.shouldSearch && !searchPlan.disabled && searchPlan.queries.length > 0;
   let skippedForOffline = false;
 
   const normalizedDeepResearch = normalizeDeepResearchMeta(deepResearch);
@@ -1600,26 +1665,39 @@ ipcMain.handle('ask-ollama', async (
   }
 
   if (allowSearch) {
-    const online = await hasNetworkConnectivity();
-    if (!online) {
-      allowSearch = false;
-      skippedForOffline = true;
+    try {
+      const online = await hasNetworkConnectivity(undefined, undefined, controller.signal);
+      if (!online) {
+        allowSearch = false;
+        skippedForOffline = true;
+      } else {
+        event.sender.send('ollama-thinking', {
+          chatId,
+          stage: 'search-plan',
+          message: searchPlan.message,
+          queries: searchPlan.queries,
+        });
+
+        contextResult = await performWebSearch(searchPlan.queries, {
+          limit: effectiveSettings.searchResultLimit,
+          timeoutMs: 6500,
+          pageTimeoutMs: 5000,
+          signal: controller.signal,
+        });
+      }
+    } catch (err) {
+      if (isAbortError(err) || requestControl.cancelled) {
+        event.sender.send('ollama-stream', { chatId, aborted: true, done: true });
+        return { chatId, aborted: true };
+      }
+      console.error('Error gathering web context:', err);
+      event.sender.send('ollama-stream', {
+        chatId,
+        error: err.message || 'Unknown error',
+        done: true,
+      });
+      return { chatId, error: 'Error: Unable to get response' };
     }
-  }
-
-  if (allowSearch) {
-    event.sender.send('ollama-thinking', {
-      chatId,
-      stage: 'search-plan',
-      message: searchPlan.message,
-      queries: searchPlan.queries,
-    });
-
-    contextResult = await performWebSearch(searchPlan.queries, {
-      limit: effectiveSettings.searchResultLimit,
-      timeoutMs: 6500,
-      pageTimeoutMs: 5000,
-    });
 
     if (contextResult.entries.length) {
       if (shouldLimitWebContext) {
@@ -1767,7 +1845,10 @@ ipcMain.handle('ask-ollama', async (
     limitedWebContext: shouldLimitWebContext,
   });
 
-  const baseSystemMessages = [{ role: 'system', content: buildBaseSystemPrompt() }];
+  const baseSystemMessages = [{
+    role: 'system',
+    content: buildBaseSystemPrompt(effectiveSettings.autoWebSearch !== false),
+  }];
   if (initialGoal) {
     baseSystemMessages.push({
       role: 'system',
@@ -2137,6 +2218,16 @@ ipcMain.handle('ask-ollama', async (
           break;
         }
 
+        if (requestControl.cancelled) {
+          throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+        }
+
+        if (!canRunSupplementalSearch(effectiveSettings.autoWebSearch !== false, requestControl)) {
+          manualResponse = 'Web search is disabled in settings, so I cannot complete the requested supplemental search.';
+          assistantContent = manualResponse;
+          break;
+        }
+
         if (searchRetries >= maxSearchRetries) {
           manualResponse =
             'I tried to fetch additional web context but reached the search limit. Please share any references you have.';
@@ -2154,7 +2245,12 @@ ipcMain.handle('ask-ollama', async (
           queries: [query],
         });
 
-        const assistantHasNetwork = await hasNetworkConnectivity();
+        controller = replaceRequestController(requestControl);
+        if (requestControl.cancelled) {
+          throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+        }
+
+        const assistantHasNetwork = await hasNetworkConnectivity(undefined, undefined, controller.signal);
         if (!assistantHasNetwork) {
           const offlineMessage = 'Assistant requested web context, but no network connection is available.';
           contextMessage = offlineMessage;
@@ -2168,10 +2264,7 @@ ipcMain.handle('ask-ollama', async (
             retrievedAt: contextResult.retrievedAt,
           });
 
-          controller = new AbortController();
-          if (requestId) {
-            activeRequests.set(requestId, controller);
-          }
+          controller = replaceRequestController(requestControl);
           modelStageAnnounced = false;
           generationStageAnnounced = false;
           continue;
@@ -2181,7 +2274,12 @@ ipcMain.handle('ask-ollama', async (
           limit: effectiveSettings.searchResultLimit,
           timeoutMs: 6500,
           pageTimeoutMs: 5000,
+          signal: controller.signal,
         });
+
+        if (requestControl.cancelled) {
+          throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+        }
 
         const supplementalText = supplemental.entries.length
           ? formatSearchEntries(supplemental.entries, supplemental.retrievedAt, supplemental.queries)
@@ -2211,10 +2309,7 @@ ipcMain.handle('ask-ollama', async (
           retrievedAt: contextResult.retrievedAt,
         });
 
-        controller = new AbortController();
-        if (requestId) {
-          activeRequests.set(requestId, controller);
-        }
+        controller = replaceRequestController(requestControl);
         modelStageAnnounced = false;
         generationStageAnnounced = false;
         continue;
@@ -2224,10 +2319,6 @@ ipcMain.handle('ask-ollama', async (
       break;
     }
   } catch (err) {
-    if (requestId) {
-      activeRequests.delete(requestId);
-    }
-
     if (err.name === 'AbortError') {
       event.sender.send('ollama-stream', {
         chatId,
@@ -2308,10 +2399,6 @@ ipcMain.handle('ask-ollama', async (
     });
   }
 
-  if (requestId) {
-    activeRequests.delete(requestId);
-  }
-
   const trimmedAnswer = assistantContent.trim();
   if (Array.isArray(contextResult.queries) && contextResult.queries.length) {
     contextQueries = contextResult.queries;
@@ -2324,47 +2411,35 @@ ipcMain.handle('ask-ollama', async (
     !usedWebSearch && (conversationFirst || conversationAnalysis.confidence >= 0.65);
   const finalReasoning = reasoningTranscript.trim();
 
-  chat.messages.push(
-    {
-      id: randomUUID(),
-      role: 'user',
-      content: prompt,
-      createdAt: now,
+  chat.messages.push({
+    id: randomUUID(),
+    role: 'assistant',
+    content: trimmedAnswer,
+    createdAt: new Date().toISOString(),
+    meta: {
+      context: contextResult.text,
+      contextQueries,
+      contextRetrievedAt,
+      usedWebSearch,
+      reusedConversationMemory,
+      conversationConfidence: conversationAnalysis.confidence,
+      conversationCoverage: conversationAnalysis.coverageRatio,
+      goalAligned,
+      primaryGoal: initialGoal || undefined,
+      assistantTurnsBefore: assistantTurns,
+      webContextTurnsBefore: webContextTurns,
+      limitedWebContext: shouldLimitWebContext,
+      userLinks: contextResult.userLinks,
+      assistantSearchRequests: searchRetries,
+      reasoning: finalReasoning,
+      supportsReasoning: reasoningDetected,
+      attachments: contextResult.attachments,
+      deepResearch: contextResult.deepResearch,
+      timing: timingInfo,
     },
-    {
-      id: randomUUID(),
-      role: 'assistant',
-      content: trimmedAnswer,
-      createdAt: new Date().toISOString(),
-      meta: {
-        context: contextResult.text,
-        contextQueries,
-        contextRetrievedAt,
-        usedWebSearch,
-        reusedConversationMemory,
-        conversationConfidence: conversationAnalysis.confidence,
-        conversationCoverage: conversationAnalysis.coverageRatio,
-        goalAligned,
-        primaryGoal: initialGoal || undefined,
-        assistantTurnsBefore: assistantTurns,
-        webContextTurnsBefore: webContextTurns,
-        limitedWebContext: shouldLimitWebContext,
-        userLinks: contextResult.userLinks,
-        assistantSearchRequests: searchRetries,
-        reasoning: finalReasoning,
-        supportsReasoning: reasoningDetected,
-        attachments: contextResult.attachments,
-        deepResearch: contextResult.deepResearch,
-        timing: timingInfo,
-      },
-    }
-  );
+  });
 
   chat.conversationDigest = buildConversationDigest(chat);
-
-  if (!chat.title || chat.title === 'New Chat') {
-    chat.title = prompt.length > 60 ? `${prompt.slice(0, 60)}…` : prompt;
-  }
 
   upsertChat(chat);
   await persistChats();
@@ -2389,6 +2464,9 @@ ipcMain.handle('ask-ollama', async (
     assistantSearchRequests: searchRetries,
     supportsReasoning: reasoningDetected,
   };
+  } finally {
+    releaseRequestControl(activeRequests, requestId, requestControl);
+  }
 });
 
 function initializeAutoUpdates() {
@@ -2796,44 +2874,12 @@ function getEffectiveSettings() {
   return safe;
 }
 
-function clampSearchLimit(value) {
-  const numeric = Number.isFinite(value) ? value : DEFAULT_SETTINGS.searchResultLimit;
-  return Math.max(1, Math.min(12, Math.round(numeric)));
-}
-
 function normalizeTheme(theme) {
   const allowed = ['system', 'light', 'dark', 'cream'];
   if (allowed.includes(theme)) {
     return theme;
   }
   return DEFAULT_SETTINGS.theme;
-}
-
-function shouldUseWebSearch(prompt) {
-  if (!prompt) {
-    return false;
-  }
-
-  const lower = prompt.toLowerCase();
-  const questionWords = [
-    'who',
-    'what',
-    'when',
-    'where',
-    'why',
-    'how',
-    'latest',
-    'today',
-    'current',
-    'news',
-    'update',
-    'updates',
-    'breaking',
-  ];
-  const looksLikeQuestion = prompt.trim().endsWith('?');
-  const containsKeyword = questionWords.some((word) => lower.includes(word));
-
-  return looksLikeQuestion || containsKeyword;
 }
 
 async function performWebSearch(queries, options = {}) {
@@ -2860,8 +2906,11 @@ async function performWebSearch(queries, options = {}) {
     for (const query of uniqueQueries) {
       let results = [];
       try {
-        results = await fetchDuckDuckGoResults(query, searchTimeout);
+        results = await fetchDuckDuckGoResults(query, searchTimeout, options.signal);
       } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
+        }
         console.error(`DuckDuckGo search failed for "${query}":`, err?.message || err);
         continue;
       }
@@ -2905,6 +2954,7 @@ async function performWebSearch(queries, options = {}) {
       maxPages: Math.min(entries.length, Math.max(1, Math.min(4, maxEntries))),
       maxCharsPerEntry: 1400,
       timeoutMs: pageTimeout,
+      signal: options.signal,
     });
 
     return {
@@ -2914,12 +2964,15 @@ async function performWebSearch(queries, options = {}) {
       retrievedAt,
     };
   } catch (err) {
+    if (options.signal?.aborted) {
+      throw err;
+    }
     console.error('Web search failed:', err);
     return { text: '', entries: [], queries: uniqueQueries, retrievedAt };
   }
 }
 
-async function fetchDuckDuckGoResults(query, timeoutMs) {
+async function fetchDuckDuckGoResults(query, timeoutMs, signal) {
   const trimmedQuery = typeof query === 'string' ? query.trim() : '';
   if (!trimmedQuery) {
     return [];
@@ -2940,6 +2993,7 @@ async function fetchDuckDuckGoResults(query, timeoutMs) {
           method: variant.method || 'GET',
           headers: buildDuckDuckGoHeaders(variant.type, variant.headers),
           body: typeof variant.buildBody === 'function' ? variant.buildBody(trimmedQuery) : undefined,
+          signal,
         },
         timeoutMs
       );
@@ -2951,9 +3005,9 @@ async function fetchDuckDuckGoResults(query, timeoutMs) {
 
       let parsed = [];
       if (variant.type === 'json') {
-        parsed = parseDuckDuckGoInstantAnswer(await response.json());
+        parsed = parseDuckDuckGoInstantAnswer(await readResponseBody(response, 'json', signal));
       } else {
-        const html = await response.text();
+        const html = await readResponseBody(response, 'text', signal);
         parsed = parseDuckDuckGoHtml(html);
       }
 
@@ -2963,6 +3017,9 @@ async function fetchDuckDuckGoResults(query, timeoutMs) {
 
       attemptErrors.push(`${variant.name}: empty`);
     } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
       attemptErrors.push(`${variant.name}: ${err?.message || err}`);
     }
   }
@@ -3121,7 +3178,7 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   if (externalSignal) {
     if (externalSignal.aborted) {
       clearTimeout(timeoutId);
-      return Promise.reject(new Error('The operation was aborted.'));
+      return Promise.reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
     }
 
     externalAbortHandler = () => controller.abort();
@@ -3140,6 +3197,9 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   return fetch(url, { ...rest, signal: controller.signal })
     .catch((err) => {
       if (err.name === 'AbortError') {
+        if (externalSignal?.aborted) {
+          throw err;
+        }
         const timeoutError = new Error(`Request timed out after ${timeoutMs}ms`);
         timeoutError.name = 'TimeoutError';
         throw timeoutError;
@@ -3147,6 +3207,21 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
       throw err;
     })
     .finally(cleanup);
+}
+
+async function readResponseBody(response, method, signal) {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+  }
+  const abortHandler = () => {
+    response.body?.destroy(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+  };
+  signal?.addEventListener?.('abort', abortHandler, { once: true });
+  try {
+    return await response[method]();
+  } finally {
+    signal?.removeEventListener?.('abort', abortHandler);
+  }
 }
 
 async function enrichEntriesWithPageContent(entries, options = {}) {
@@ -3179,6 +3254,7 @@ async function enrichEntriesWithPageContent(entries, options = {}) {
             'Mozilla/5.0 (Macintosh; Intel Mac OS X 13_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.1 Safari/605.1.15',
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         },
+        signal: options.signal,
         redirect: 'follow',
       }, pageTimeout);
 
@@ -3186,13 +3262,16 @@ async function enrichEntriesWithPageContent(entries, options = {}) {
         continue;
       }
 
-      const html = await res.text();
+      const html = await readResponseBody(res, 'text', options.signal);
       const extracted = extractPageSummary(html, { maxChars });
       if (extracted) {
         entry.summary = extracted;
         fetchedCount += 1;
       }
     } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
       console.error(`Failed to fetch page content for ${entry.url}:`, err.message || err);
     }
   }
@@ -3544,6 +3623,7 @@ async function generateQuerySuggestions({
   timeline,
   existingQueries = [],
   maxSuggestions = 2,
+  signal,
 }) {
   if (!model || !Array.isArray(timeline) || !timeline.length) {
     return [];
@@ -3607,7 +3687,7 @@ async function generateQuerySuggestions({
   ];
 
   try {
-    const response = await chatCompletion(model, messages, { timeoutMs: 20000 });
+    const response = await chatCompletion(model, messages, { timeoutMs: 20000, signal });
     const parsed = extractJsonObjectFromText(response.content);
     if (!parsed || !Array.isArray(parsed.queries)) {
       return [];
@@ -3617,6 +3697,9 @@ async function generateQuerySuggestions({
       .filter((query) => query && !existingQueries.includes(query))
       .slice(0, maxSuggestions);
   } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     console.error('Failed to generate model-query suggestions:', err);
     return [];
   }
@@ -3690,7 +3773,13 @@ function createSearchPlan(prompt, prefs = getDefaultSettings(), userPrompt = '',
   const basePrompt = directiveQuery || analysisPrompt;
 
   const genericFresh = !directiveDetected && isGenericFreshInfoPrompt(basePrompt);
-  const baseShouldSearch = shouldUseWebSearch(basePrompt);
+  const baseShouldSearch = shouldStartWebSearch({
+    autoEnabled,
+    directiveDetected,
+    directiveQuery,
+    genericFresh,
+    prompt: basePrompt,
+  });
 
   let queries;
   if (directiveQuery) {
@@ -3715,8 +3804,7 @@ function createSearchPlan(prompt, prefs = getDefaultSettings(), userPrompt = '',
     };
   }
 
-  const hasQueries = queries.length > 0;
-  let shouldSearch = autoEnabled ? hasQueries || baseShouldSearch || genericFresh : baseShouldSearch || genericFresh;
+  let shouldSearch = baseShouldSearch;
   const minimalGaps =
     missingTerms.length === 0 ||
     (missingTerms.length === 1 && (promptTokenCount === null || promptTokenCount > 1));
@@ -3786,128 +3874,7 @@ function createSearchPlan(prompt, prefs = getDefaultSettings(), userPrompt = '',
 }
 
 function isGenericFreshInfoPrompt(prompt) {
-  const lower = prompt.toLowerCase();
-  const genericPhrases = [
-    'latest news',
-    'whats the latest news',
-    "what's the latest news",
-    'what is the latest news',
-    'what is happening',
-    "what's happening",
-    'current events',
-    'latest updates',
-    'latest headlines',
-    'breaking news',
-  ];
-
-  if (genericPhrases.some((phrase) => lower === phrase || lower.startsWith(`${phrase} `))) {
-    return true;
-  }
-
-  if (prompt.split(/\s+/).length <= 4 && /latest|news|update|updates|headlines/.test(lower)) {
-    return true;
-  }
-
-  return false;
-}
-
-function extractDirectiveQuery(prompt) {
-  const result = { detected: false, query: '' };
-
-  if (!prompt || typeof prompt !== 'string') {
-    return result;
-  }
-
-  const directivePattern =
-    /(fetch|get)\s+(?:me\s+)?(?:this|that|the)?\s*(?:page|information|article|details|story|resource|data)(?:\s+(?:about|on|regarding)\s+)?(.*)/i;
-  const triggerPattern =
-    /(fetch|get)\s+(?:me\s+)?(?:this|that|the)?\s*(?:page|information|article|details|story|resource|data)/i;
-
-  if (!triggerPattern.test(prompt.toLowerCase())) {
-    return result;
-  }
-
-  result.detected = true;
-
-  const lines = prompt.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!triggerPattern.test(line.toLowerCase())) {
-      continue;
-    }
-
-    let candidate = '';
-
-    const colonIndex = line.lastIndexOf(':');
-    if (colonIndex !== -1 && colonIndex < line.length - 1) {
-      candidate = line.slice(colonIndex + 1).trim();
-    }
-
-    if (!candidate) {
-      const match = line.match(directivePattern);
-      if (match && match[2]) {
-        candidate = match[2].trim();
-      }
-    }
-
-    if (!candidate) {
-      const quoted = line.match(/["“'‘](.+?)["”'’]$/);
-      if (quoted && quoted[1]) {
-        candidate = quoted[1].trim();
-      }
-    }
-
-    if (!candidate && i + 1 < lines.length) {
-      candidate = lines[i + 1];
-    }
-
-    if (!candidate && i > 0) {
-      candidate = lines[i - 1];
-    }
-
-    const cleaned = cleanDirectiveQuery(candidate);
-    if (cleaned) {
-      return { detected: true, query: cleaned };
-    }
-  }
-
-  const fallbackMatch = prompt.match(directivePattern);
-  if (fallbackMatch && fallbackMatch[2]) {
-    const cleaned = cleanDirectiveQuery(fallbackMatch[2]);
-    if (cleaned) {
-      return { detected: true, query: cleaned };
-    }
-  }
-
-  return result;
-}
-
-function cleanDirectiveQuery(raw) {
-  if (!raw || typeof raw !== 'string') {
-    return '';
-  }
-
-  let value = raw.trim();
-  if (!value) {
-    return '';
-  }
-
-  if (/^https?:\/\//i.test(value)) {
-    return '';
-  }
-
-  value = value
-    .replace(/^(?:fetch|get)\s+(?:me\s+)?(?:this|that|the)?\s*(?:page|information|article|details|story|resource|data)/i, '')
-    .replace(/^[:\-–—\s]+/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (!value || value.length < 3) {
-    return '';
-  }
-
-  return value;
+  return shouldUseWebSearch(prompt);
 }
 
 function generateSearchQueries(prompt) {
@@ -3958,19 +3925,6 @@ function extractNewsTopic(prompt) {
   }
 
   return '';
-}
-
-function buildBaseSystemPrompt() {
-  return [
-    'You are a precise assistant that values factual accuracy and depth.',
-    'Use the conversation history and supplied context to craft comprehensive, user-facing answers.',
-    'Prioritize the existing conversation memory over new web searches; rely on dialogue unless essential details are missing.',
-    'Never assume the user can open a website—surface the key facts directly in your reply.',
-    'Cite the source domain in parentheses when you use supplied context.',
-    'If the provided context does not answer the question, say you do not know.',
-    'When you truly require fresh web information, reply with exactly [[search: your query]] and nothing else, then wait for new context before answering.',
-    'Do not emit the [[search: …]] directive unless the conversation and provided context cannot answer the request.',
-  ].join(' ');
 }
 
 function buildGoalInstruction(initialGoal, latestPrompt) {
@@ -4139,7 +4093,10 @@ function truncateSnippet(snippet) {
 }
 
 
-function hasNetworkConnectivity(timeoutMs = 2500, cacheMs = 5000) {
+function hasNetworkConnectivity(timeoutMs = 2500, cacheMs = 5000, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+  }
   if (!dnsPromises || typeof dnsPromises.lookup !== 'function') {
     return Promise.resolve(true);
   }
@@ -4149,8 +4106,10 @@ function hasNetworkConnectivity(timeoutMs = 2500, cacheMs = 5000) {
     return Promise.resolve(lastConnectivityStatus);
   }
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
+    let timer;
+    const cleanup = () => signal?.removeEventListener?.('abort', handleAbort);
     const finalize = (status) => {
       if (settled) {
         return;
@@ -4158,10 +4117,21 @@ function hasNetworkConnectivity(timeoutMs = 2500, cacheMs = 5000) {
       settled = true;
       lastConnectivityCheck = Date.now();
       lastConnectivityStatus = status;
+      cleanup();
       resolve(status);
     };
+    const handleAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+    };
 
-    const timer = setTimeout(() => finalize(false), timeoutMs);
+    signal?.addEventListener?.('abort', handleAbort, { once: true });
+    timer = setTimeout(() => finalize(false), timeoutMs);
 
     dnsPromises
       .lookup('duckduckgo.com')

@@ -1,4 +1,12 @@
 const urlRegex = /https?:\/\/[^\s]+/gi;
+const {
+  completeAnalyticsSend,
+  createAttachmentSnapshot,
+  createLastWriteWinsUpdater,
+  isInteractionBusy,
+  persistAttachmentConsumption,
+  removeConsumedAttachments,
+} = window.DioxideHelpers;
 
 let modelSelect;
 let modelPickerButton;
@@ -36,6 +44,8 @@ let shareAnalyticsToggle;
 let tutorialAnalyticsCheckbox;
 let ollamaEndpointInput;
 let chatCompatToggle;
+let autoWebSearchToggle;
+let searchResultLimitInput;
 let modelStatusText;
 let sidebar;
 let deepResearchShelf;
@@ -56,7 +66,7 @@ const DEFAULT_SETTINGS = {
   searchResultLimit: 10,
   theme: 'system',
   showTutorial: true,
-  shareAnalytics: true,
+  shareAnalytics: false,
   ollamaEndpoint: 'http://localhost:11434',
   useOpenAICompatibleEndpoint: false,
 };
@@ -94,6 +104,7 @@ const state = {
   currentChat: null,
   pendingAssistantByChat: new Map(),
   isStreaming: false,
+  isSubmitting: false,
   settings: { ...DEFAULT_SETTINGS },
   settingsPanelOpen: false,
   activeRequestId: null,
@@ -103,6 +114,7 @@ const state = {
   attachmentBytes: 0,
   attachmentWarnings: [],
   attachmentProcessingStartedAt: null,
+  attachmentVersion: 0,
   sidebarCollapsed: true,
   deepResearch: createDeepResearchState(),
   models: [],
@@ -141,6 +153,11 @@ let analyticsQueueLoaded = false;
 let analyticsQueue = [];
 let analyticsFlushTimer = null;
 let analyticsFlushInFlight = false;
+let analyticsQueueEpoch = 0;
+let analyticsPreferenceEpoch = 0;
+const persistAnalyticsPreference = createLastWriteWinsUpdater((enabled) =>
+  window.api.updateSettings({ shareAnalytics: enabled })
+);
 
 const createRequestId = () => (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
 
@@ -352,9 +369,28 @@ function persistAnalyticsQueue() {
     return;
   }
   try {
+    if (!analyticsQueue.length) {
+      window.localStorage.removeItem(ANALYTICS_QUEUE_STORAGE_KEY);
+      return;
+    }
     window.localStorage.setItem(ANALYTICS_QUEUE_STORAGE_KEY, JSON.stringify(analyticsQueue));
   } catch (err) {
     console.error('Failed to persist analytics queue:', err);
+  }
+}
+
+function clearAnalyticsQueue() {
+  analyticsQueueEpoch += 1;
+  analyticsQueue = [];
+  analyticsQueueLoaded = true;
+  if (analyticsFlushTimer) {
+    clearTimeout(analyticsFlushTimer);
+    analyticsFlushTimer = null;
+  }
+  try {
+    window.localStorage?.removeItem(ANALYTICS_QUEUE_STORAGE_KEY);
+  } catch (err) {
+    console.error('Failed to clear analytics queue:', err);
   }
 }
 
@@ -382,12 +418,27 @@ async function flushAnalyticsQueue() {
     return;
   }
   analyticsFlushInFlight = true;
+  const flushEpoch = analyticsQueueEpoch;
   try {
     while (analyticsQueue.length && analyticsReady) {
-      const { name, props } = analyticsQueue[0];
+      const event = analyticsQueue[0];
+      const { name, props } = event;
       try {
-        await window.api.trackAnalyticsEvent(name, props);
-        analyticsQueue.shift();
+        const result = await window.api.trackAnalyticsEvent(name, props);
+        if (!result?.queued) {
+          break;
+        }
+        const nextQueue = completeAnalyticsSend(
+          analyticsQueue,
+          event,
+          flushEpoch,
+          analyticsQueueEpoch,
+          analyticsReady
+        );
+        if (nextQueue === analyticsQueue) {
+          break;
+        }
+        analyticsQueue = nextQueue;
         persistAnalyticsQueue();
       } catch (err) {
         console.error('Failed to send analytics event:', err);
@@ -583,6 +634,10 @@ function syncSendButtonState() {
       sendButton.disabled = false;
     }
     sendButton.classList.add('send-btn-stop');
+  } else if (state.isSubmitting) {
+    sendButton.textContent = 'Sending…';
+    sendButton.disabled = true;
+    sendButton.classList.remove('send-btn-stop');
   } else {
     state.stopRequested = false;
     sendButton.textContent = 'Send';
@@ -724,7 +779,7 @@ function removeEmptyState() {
 }
 
 function trackAnalyticsEvent(name, props = {}) {
-  if (!name) {
+  if (!name || !state.settings?.shareAnalytics) {
     return;
   }
   try {
@@ -740,8 +795,14 @@ function trackAnalyticsEvent(name, props = {}) {
 
 async function setShareAnalyticsPreference(enabled) {
   const share = Boolean(enabled);
+  const preferenceEpoch = ++analyticsPreferenceEpoch;
   state.settings = state.settings || { ...DEFAULT_SETTINGS };
   state.settings.shareAnalytics = share;
+
+  if (!share) {
+    analyticsReady = false;
+    clearAnalyticsQueue();
+  }
 
   if (typeof window.api.initAnalytics !== 'function') {
     analyticsInitialized = false;
@@ -751,6 +812,9 @@ async function setShareAnalyticsPreference(enabled) {
 
   try {
     const result = await window.api.initAnalytics({ optOut: !share });
+    if (preferenceEpoch !== analyticsPreferenceEpoch) {
+      return analyticsReady;
+    }
     analyticsInitialized = Boolean(result?.initialized);
     analyticsReady = analyticsInitialized && !result?.optedOut;
     if (analyticsReady) {
@@ -758,12 +822,38 @@ async function setShareAnalyticsPreference(enabled) {
       flushAnalyticsQueue();
     }
   } catch (err) {
+    if (preferenceEpoch !== analyticsPreferenceEpoch) {
+      return analyticsReady;
+    }
     analyticsInitialized = false;
     analyticsReady = false;
     console.error('Failed to initialize analytics:', err);
   }
 
   return analyticsReady;
+}
+
+async function updateAnalyticsPreference(enabled, source) {
+  const share = Boolean(enabled);
+  const analyticsReadyPromise = setShareAnalyticsPreference(share);
+  try {
+    const [ready, write] = await Promise.all([
+      analyticsReadyPromise,
+      persistAnalyticsPreference(share),
+    ]);
+    if (!write.current) {
+      return false;
+    }
+    state.settings = { ...DEFAULT_SETTINGS, ...write.result, shareAnalytics: share };
+    applySettingsToUI();
+    if (share && ready) {
+      trackAnalyticsEvent('analytics_enabled', { source });
+    }
+    return true;
+  } catch (err) {
+    console.error('Failed to update analytics preference:', err);
+    return false;
+  }
 }
 
 function cloneAttachmentList(list) {
@@ -788,21 +878,37 @@ function computeTruncationWarnings(attachments) {
 function syncAttachmentsForCurrentChat({ persist = true } = {}) {
   const chatId = state.currentChatId;
   if (!chatId || !state.currentChat) {
-    return;
+    return Promise.resolve();
   }
 
   state.currentChat.attachments = cloneAttachmentList(state.attachments);
 
   if (persist && typeof window.api.setChatAttachments === 'function') {
     const payload = cloneAttachmentList(state.attachments);
-    window.api
-      .setChatAttachments({ chatId, attachments: payload })
-      .catch((err) => console.error('Failed to persist chat attachments:', err));
+    return window.api.setChatAttachments({ chatId, attachments: payload }).then((result) => {
+      if (!result?.success) {
+        const message = result?.error || 'Unable to save attachment changes.';
+        showToast(message, { variant: 'warning' });
+        console.error('Failed to persist chat attachments:', message);
+        return false;
+      }
+      return true;
+    }).catch((err) => {
+      showToast(`Unable to save attachment changes: ${err?.message || 'Unknown error.'}`, { variant: 'warning' });
+      console.error('Failed to persist chat attachments:', err);
+      return false;
+    });
   }
+  if (persist) {
+    showToast('Unable to save attachment changes: persistence is unavailable.', { variant: 'warning' });
+    return Promise.resolve(false);
+  }
+  return Promise.resolve();
 }
 
 function setCurrentChatAttachments(next, { persist = true, keepWarnings = false } = {}) {
   state.attachments = cloneAttachmentList(next);
+  state.attachmentVersion += 1;
   recalcAttachmentBytes();
 
   if (!keepWarnings) {
@@ -811,7 +917,7 @@ function setCurrentChatAttachments(next, { persist = true, keepWarnings = false 
 
   renderAttachmentList();
 
-  syncAttachmentsForCurrentChat({ persist });
+  return syncAttachmentsForCurrentChat({ persist });
 }
 
 function composeAttachmentStatusText() {
@@ -1073,7 +1179,7 @@ function registerComposerDropZone() {
     dragDepth = 0;
     setComposerDragState(false);
 
-    if (state.isStreaming) {
+    if (isInteractionBusy(state)) {
       showToast('Wait for the current reply to finish before adding files.', { variant: 'warning', duration: 5000 });
       return;
     }
@@ -1108,7 +1214,7 @@ function updateAttachmentHint() {
   }
   const count = state.attachments.length;
   const total = state.attachmentBytes;
-  const base = `Up to ${ATTACHMENT_LIMIT} files • ${formatBytes(ATTACHMENT_MAX_FILE_BYTES)} each (max ${formatBytes(ATTACHMENT_TOTAL_BYTES)} total, ${ATTACHMENT_CHAR_LIMIT.toLocaleString()} chars/file)`;
+  const base = `Sent once with the next prompt • Up to ${ATTACHMENT_LIMIT} files • ${formatBytes(ATTACHMENT_MAX_FILE_BYTES)} each (max ${formatBytes(ATTACHMENT_TOTAL_BYTES)} total, ${ATTACHMENT_CHAR_LIMIT.toLocaleString()} chars/file)`;
   if (!count) {
     attachmentHintEl.textContent = base;
     return;
@@ -1163,6 +1269,9 @@ function renderAttachmentList() {
 }
 
 function removeAttachment(id) {
+  if (isInteractionBusy(state)) {
+    return;
+  }
   const index = state.attachments.findIndex((file) => file.id === id);
   if (index === -1) {
     return;
@@ -1186,7 +1295,7 @@ function removeAttachment(id) {
 }
 
 async function handleAttachmentPick() {
-  if (state.isStreaming) {
+  if (isInteractionBusy(state)) {
     return;
   }
   await requestAttachmentLoad();
@@ -1207,7 +1316,7 @@ function offerAttachmentUndo(file) {
 }
 
 function restoreAttachment(file) {
-  if (!file) {
+  if (!file || isInteractionBusy(state)) {
     return;
   }
 
@@ -1225,7 +1334,7 @@ function restoreAttachment(file) {
 }
 
 async function requestAttachmentLoad(extraOptions = {}) {
-  if (typeof window.api.pickLocalFiles !== 'function') {
+  if (isInteractionBusy(state) || typeof window.api.pickLocalFiles !== 'function') {
     return;
   }
 
@@ -1236,6 +1345,9 @@ async function requestAttachmentLoad(extraOptions = {}) {
       ...extraOptions,
     });
 
+    if (isInteractionBusy(state)) {
+      return;
+    }
     applyAttachmentSelection(result);
   } catch (err) {
     const fallbackWarning = `Unable to attach files: ${err?.message || 'Unknown error.'}`;
@@ -1343,6 +1455,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   tutorialAnalyticsCheckbox = document.getElementById('tutorialAnalyticsCheckbox');
   ollamaEndpointInput = document.getElementById('ollamaEndpointInput');
   chatCompatToggle = document.getElementById('chatCompatToggle');
+  autoWebSearchToggle = document.getElementById('autoWebSearchToggle');
+  searchResultLimitInput = document.getElementById('searchResultLimitInput');
   modelStatusText = document.getElementById('modelStatus');
   updateModelStatus('Models not loaded yet.', 'muted');
   renderNoModelsPlaceholder();
@@ -1433,7 +1547,7 @@ function registerUIListeners() {
   refreshModelsButton.addEventListener('click', populateModels);
 
   newChatButton.addEventListener('click', async () => {
-    if (state.isStreaming) {
+    if (isInteractionBusy(state)) {
       return;
     }
     await handleNewChat();
@@ -1445,7 +1559,7 @@ function registerUIListeners() {
   });
 
   sendButton?.addEventListener('click', async (event) => {
-    if (!state.isStreaming) {
+    if (!isInteractionBusy(state)) {
       return;
     }
     event.preventDefault();
@@ -1464,7 +1578,7 @@ function registerUIListeners() {
   promptInput.addEventListener('input', handlePromptAutosize);
 
   attachButton?.addEventListener('click', async () => {
-    if (state.isStreaming) {
+    if (isInteractionBusy(state)) {
       return;
     }
     await handleAttachmentPick();
@@ -1472,7 +1586,7 @@ function registerUIListeners() {
 
   composerDeepResearchButton?.addEventListener('click', toggleDeepResearchEnabled);
   composerDeepResearchButton?.addEventListener('keydown', async (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || state.isStreaming) {
+    if (event.key !== 'Enter' || event.shiftKey || isInteractionBusy(state)) {
       return;
     }
     event.preventDefault();
@@ -1508,28 +1622,10 @@ function registerUIListeners() {
     applySettingsUpdate({ theme: nextTheme });
   });
   shareAnalyticsToggle?.addEventListener('change', async () => {
-    const enabled = shareAnalyticsToggle.checked;
-    const wasReady = analyticsReady;
-    if (!enabled && wasReady) {
-      trackAnalyticsEvent('analytics_disabled', { source: 'settings' });
-    }
-    await setShareAnalyticsPreference(enabled);
-    applySettingsUpdate({ shareAnalytics: enabled });
-    if (enabled) {
-      trackAnalyticsEvent('analytics_enabled', { source: 'settings' });
-    }
+    await updateAnalyticsPreference(shareAnalyticsToggle.checked, 'settings');
   });
   tutorialAnalyticsCheckbox?.addEventListener('change', async () => {
-    const enabled = tutorialAnalyticsCheckbox.checked;
-    const wasReady = analyticsReady;
-    if (!enabled && wasReady) {
-      trackAnalyticsEvent('analytics_disabled', { source: 'tutorial' });
-    }
-    await setShareAnalyticsPreference(enabled);
-    applySettingsUpdate({ shareAnalytics: enabled });
-    if (enabled) {
-      trackAnalyticsEvent('analytics_enabled', { source: 'tutorial' });
-    }
+    await updateAnalyticsPreference(tutorialAnalyticsCheckbox.checked, 'tutorial');
   });
   ollamaEndpointInput?.addEventListener('change', async () => {
     const value = typeof ollamaEndpointInput.value === 'string' ? ollamaEndpointInput.value.trim() : '';
@@ -1541,6 +1637,12 @@ function registerUIListeners() {
     await applySettingsUpdate({ useOpenAICompatibleEndpoint: enabled });
     await populateModels();
   });
+  autoWebSearchToggle?.addEventListener('change', async () => {
+    await applySettingsUpdate({ autoWebSearch: autoWebSearchToggle.checked });
+  });
+  searchResultLimitInput?.addEventListener('change', async () => {
+    await applySettingsUpdate({ searchResultLimit: Number(searchResultLimitInput.value) });
+  });
 
   deleteAllChatsButton?.addEventListener('click', handleDeleteAllChats);
   openTutorialButton?.addEventListener('click', () => {
@@ -1548,7 +1650,7 @@ function registerUIListeners() {
       tutorialDismissCheckbox.checked = Boolean(state.settings?.showTutorial ?? true);
     }
     if (tutorialAnalyticsCheckbox) {
-      tutorialAnalyticsCheckbox.checked = Boolean(state.settings?.shareAnalytics !== false);
+      tutorialAnalyticsCheckbox.checked = Boolean(state.settings?.shareAnalytics);
     }
     openTutorial();
   });
@@ -1586,7 +1688,7 @@ function registerUIListeners() {
     if (cmdOrCtrl && !event.shiftKey && !event.altKey && !event.isComposing) {
       if (event.key === 'n' || event.key === 'N') {
         event.preventDefault();
-        if (!state.isStreaming) {
+        if (!isInteractionBusy(state)) {
           await handleNewChat();
         }
       }
@@ -1615,20 +1717,7 @@ async function loadSettings() {
     state.settings = state.settings || { ...DEFAULT_SETTINGS };
   }
 
-  const enforced = {};
-  if (state.settings.autoWebSearch !== DEFAULT_SETTINGS.autoWebSearch) {
-    state.settings.autoWebSearch = DEFAULT_SETTINGS.autoWebSearch;
-    enforced.autoWebSearch = DEFAULT_SETTINGS.autoWebSearch;
-  }
-  if (state.settings.searchResultLimit !== DEFAULT_SETTINGS.searchResultLimit) {
-    state.settings.searchResultLimit = DEFAULT_SETTINGS.searchResultLimit;
-    enforced.searchResultLimit = DEFAULT_SETTINGS.searchResultLimit;
-  }
-  if (Object.keys(enforced).length) {
-    await applySettingsUpdate(enforced);
-  }
-
-  await setShareAnalyticsPreference(state.settings.shareAnalytics !== false);
+  await setShareAnalyticsPreference(Boolean(state.settings.shareAnalytics));
   applySettingsToUI();
 }
 
@@ -1636,16 +1725,22 @@ function applySettingsToUI() {
   const prefs = state.settings || DEFAULT_SETTINGS;
 
   if (shareAnalyticsToggle) {
-    shareAnalyticsToggle.checked = prefs.shareAnalytics !== false;
+    shareAnalyticsToggle.checked = Boolean(prefs.shareAnalytics);
   }
   if (tutorialAnalyticsCheckbox) {
-    tutorialAnalyticsCheckbox.checked = prefs.shareAnalytics !== false;
+    tutorialAnalyticsCheckbox.checked = Boolean(prefs.shareAnalytics);
   }
   if (ollamaEndpointInput) {
     ollamaEndpointInput.value = prefs.ollamaEndpoint || DEFAULT_SETTINGS.ollamaEndpoint;
   }
   if (chatCompatToggle) {
     chatCompatToggle.checked = Boolean(prefs.useOpenAICompatibleEndpoint);
+  }
+  if (autoWebSearchToggle) {
+    autoWebSearchToggle.checked = Boolean(prefs.autoWebSearch);
+  }
+  if (searchResultLimitInput) {
+    searchResultLimitInput.value = String(prefs.searchResultLimit ?? DEFAULT_SETTINGS.searchResultLimit);
   }
 
   if (themeSelect) {
@@ -1700,9 +1795,6 @@ async function applySettingsUpdate(partial) {
   try {
     const updated = await window.api.updateSettings(partial);
     state.settings = { ...DEFAULT_SETTINGS, ...updated };
-    if (partial && Object.prototype.hasOwnProperty.call(partial, 'shareAnalytics')) {
-      await setShareAnalyticsPreference(state.settings.shareAnalytics !== false);
-    }
     applySettingsToUI();
   } catch (err) {
     console.error('Failed to update settings:', err);
@@ -1717,7 +1809,7 @@ function openTutorial() {
     tutorialDismissCheckbox.checked = state.settings?.showTutorial !== false;
   }
   if (tutorialAnalyticsCheckbox) {
-    tutorialAnalyticsCheckbox.checked = state.settings?.shareAnalytics !== false;
+    tutorialAnalyticsCheckbox.checked = Boolean(state.settings?.shareAnalytics);
   }
   tutorialOverlay.classList.remove('hidden');
   tutorialOverlay.setAttribute('aria-hidden', 'false');
@@ -1901,7 +1993,7 @@ function registerStreamHandlers() {
 }
 
 function toggleDeepResearchEnabled() {
-  if (state.isStreaming || state.deepResearch.running) {
+  if (isInteractionBusy(state) || state.deepResearch.running) {
     showToast('Finish the current response before changing deep research.', { variant: 'info' });
     return;
   }
@@ -1916,14 +2008,13 @@ function toggleDeepResearchEnabled() {
 
 }
 
-async function runDeepResearchSequence(topicSource, model) {
+async function runDeepResearchSequence(topicSource, model, requestId) {
   const topicInput = typeof topicSource === 'string' ? topicSource.trim() : '';
   const topic = topicInput || resolveDeepResearchTopic(topicInput);
   if (!topic) {
     return null;
   }
 
-  const requestId = createRequestId();
   const primaryGoal = resolveChatPrimaryGoal();
   state.deepResearch = {
     ...state.deepResearch,
@@ -1965,6 +2056,18 @@ async function runDeepResearchSequence(topicSource, model) {
       model,
       initialGoal: primaryGoal,
     });
+
+    if (response?.aborted) {
+      state.deepResearch = {
+        ...state.deepResearch,
+        running: false,
+        requestId: null,
+        message: 'Deep research canceled.',
+        statusLine: '',
+      };
+      updateDeepResearchShelf();
+      return null;
+    }
 
     if (response?.error) {
       throw new Error(response.error);
@@ -2825,7 +2928,7 @@ async function populateModels() {
 }
 
 async function handlePromptSubmit() {
-  if (state.isStreaming) {
+  if (isInteractionBusy(state)) {
     return;
   }
 
@@ -2853,12 +2956,6 @@ async function handlePromptSubmit() {
     return;
   }
 
-  appendUserMessage(prompt);
-  recordUserMessage(prompt);
-
-  promptInput.value = '';
-  promptInput.focus();
-
   const attachmentsPayload = state.attachments.map((file) => ({
     id: file.id,
     name: file.name,
@@ -2867,35 +2964,74 @@ async function handlePromptSubmit() {
     truncated: Boolean(file.truncated),
     content: file.content,
   }));
+  const attachmentCount = attachmentsPayload.length;
+  const attachmentBytes = state.attachmentBytes;
+  const attachmentSnapshot = createAttachmentSnapshot(
+    state.attachments,
+    state.attachmentVersion,
+    chatId
+  );
+
+  state.isSubmitting = true;
+  updateInteractivity();
+
+  try {
+    await persistAttachmentConsumption(attachmentsPayload, () => {
+      if (typeof window.api.setChatAttachments !== 'function') {
+        return Promise.resolve({ success: false, error: 'Attachment persistence is unavailable.' });
+      }
+      return window.api.setChatAttachments({ chatId, attachments: [] });
+    });
+  } catch (err) {
+    showToast(`Unable to submit attachments: ${err?.message || 'Unknown error.'}`, { variant: 'warning' });
+    state.isSubmitting = false;
+    updateInteractivity();
+    promptInput.focus();
+    return;
+  }
+
+  if (attachmentCount) {
+    const remainingAttachments = removeConsumedAttachments(
+      state.attachments,
+      attachmentSnapshot,
+      state.attachmentVersion,
+      state.currentChatId
+    );
+    setCurrentChatAttachments(remainingAttachments, { persist: false });
+  }
+
+  appendUserMessage(prompt);
+  recordUserMessage(prompt);
+
+  promptInput.value = '';
+  promptInput.focus();
 
   trackAnalyticsEvent('prompt_submitted', {
     chat_id: chatId,
     model,
     prompt_chars: prompt.length,
-    attachments: state.attachments.length,
+    attachments: attachmentCount,
     deep_research_enabled: Boolean(state.deepResearch.enabled),
   });
 
   state.stopRequested = false;
+  state.isSubmitting = false;
   state.isStreaming = true;
   updateInteractivity();
-  const hasAttachments = state.attachments.length > 0;
+  const hasAttachments = attachmentCount > 0;
   stopAttachmentStatusTimer();
   if (hasAttachments) {
     state.lastAttachmentIngestDurationMs = null;
     state.attachmentProcessingStartedAt = Date.now();
-    startAttachmentStatusTimer();
   } else {
     state.lastAttachmentIngestDurationMs = null;
   }
-  renderAttachmentList();
-
   const requestId = createRequestId();
   state.lastPromptMetrics = {
     requestId,
     promptChars: prompt.length,
-    attachmentsCount: state.attachments.length,
-    attachmentsBytes: state.attachmentBytes,
+    attachmentsCount: attachmentCount,
+    attachmentsBytes: attachmentBytes,
     startedAt: Date.now(),
     model,
     chatId,
@@ -2919,7 +3055,7 @@ async function handlePromptSubmit() {
   try {
     let deepResearchPayload = null;
     if (state.deepResearch.enabled) {
-      deepResearchPayload = await runDeepResearchSequence(prompt, model);
+      deepResearchPayload = await runDeepResearchSequence(prompt, model, requestId);
     }
 
     if (state.stopRequested) {
@@ -3077,6 +3213,9 @@ async function refreshChatList(selectedId = state.currentChatId) {
 }
 
 async function handleNewChat() {
+  if (isInteractionBusy(state)) {
+    return;
+  }
   const model = modelSelect.value || null;
   const chat = await window.api.createChat(model);
   state.currentChat = chat;
@@ -3102,7 +3241,7 @@ async function handleNewChat() {
 }
 
 async function selectChat(chatId) {
-  if (state.isStreaming) {
+  if (isInteractionBusy(state)) {
     return;
   }
 
@@ -3523,26 +3662,27 @@ function setModelControlsDisabled(disabled) {
 }
 
 function updateInteractivity() {
+  const busy = isInteractionBusy(state);
   syncSendButtonState();
   if (newChatButton) {
-    newChatButton.disabled = state.isStreaming;
+    newChatButton.disabled = busy;
   }
   if (attachButton) {
-    attachButton.disabled = state.isStreaming;
+    attachButton.disabled = busy;
   }
   if (sidebarToggleBtn) {
-    sidebarToggleBtn.disabled = state.isStreaming;
+    sidebarToggleBtn.disabled = busy;
   }
   if (!state.settingsPanelOpen) {
-    settingsButton.disabled = state.isStreaming;
+    settingsButton.disabled = busy;
   }
   if (deleteAllChatsButton) {
-    deleteAllChatsButton.disabled = state.isStreaming;
+    deleteAllChatsButton.disabled = busy;
   }
   if (composerDeepResearchButton) {
-    composerDeepResearchButton.disabled = state.isStreaming;
+    composerDeepResearchButton.disabled = busy;
   }
-  if (state.isStreaming) {
+  if (busy) {
     chatListNav.classList.add('disabled');
   } else {
     chatListNav.classList.remove('disabled');
@@ -3556,7 +3696,7 @@ function updateInteractivity() {
 }
 
 async function handleDeleteAllChats() {
-  if (!deleteAllChatsButton || state.isStreaming) {
+  if (!deleteAllChatsButton || isInteractionBusy(state)) {
     return;
   }
 

@@ -117,7 +117,6 @@
         <div
           id="composer"
           class="composer"
-          aria-describedby="attachmentHint"
           data-drop-target="true"
         >
           <div class="composer-drop-overlay" aria-hidden="true">
@@ -141,12 +140,17 @@
               id="attachBtn"
               class="attachment-button"
               aria-label="Attach local files"
+              aria-describedby="attachmentHint"
             >
               Attach file
             </button>
           </div>
             <p id="attachmentNotice" class="attachment-notice" role="status" aria-live="polite"></p>
           </div>
+
+          <p id="attachmentHint" class="attachment-hint">
+            Attachments are sent once with the next prompt, then removed.
+          </p>
 
           <ul
             id="attachmentList"
@@ -160,6 +164,7 @@
               id="promptInput"
               placeholder="Type your question..."
               aria-label="Your prompt"
+              aria-describedby="attachmentHint"
               rows="1"
             ></textarea>
             <button type="submit" id="sendBtn">Send</button>
@@ -208,6 +213,24 @@
         </fieldset>
 
         <fieldset>
+          <legend>Web search</legend>
+          <label class="setting-toggle">
+            <input type="checkbox" id="autoWebSearchToggle" />
+            <span>
+              <strong>Search the web automatically</strong>
+              <small>Gather current web context when a prompt would benefit from fresh information.</small>
+            </span>
+          </label>
+          <label class="setting-text" for="searchResultLimitInput">
+            <span>
+              <strong>Maximum search results</strong>
+              <small>Use between 1 and 12 results for each search.</small>
+            </span>
+            <input type="number" id="searchResultLimitInput" min="1" max="12" step="1" inputmode="numeric" />
+          </label>
+        </fieldset>
+
+        <fieldset>
           <legend>Appearance</legend>
           <label class="setting-text" for="themeSelect">
             <span>
@@ -237,7 +260,7 @@
         <fieldset>
           <legend>Privacy</legend>
           <label class="setting-toggle">
-            <input type="checkbox" id="shareAnalyticsToggle" checked />
+            <input type="checkbox" id="shareAnalyticsToggle" />
             <span>
               <strong>Share anonymous usage analytics</strong>
               <small>
@@ -312,7 +335,7 @@ ollama pull mistral:7b</code></pre>
           <span>Show this guide at startup</span>
         </label>
         <label class="tutorial-checkbox">
-          <input type="checkbox" id="tutorialAnalyticsCheckbox" checked />
+          <input type="checkbox" id="tutorialAnalyticsCheckbox" />
           <span>
             Share anonymous usage analytics to help improve DioxideAi.
             <a href="https://github.com/ianrelecker/dioxideai/blob/main/privacy.md" target="_blank" rel="noopener noreferrer">Here’s what’s collected.</a>
@@ -328,6 +351,7 @@ ollama pull mistral:7b</code></pre>
 
   <div id="toastHost" class="toast-host" role="status" aria-live="polite" aria-atomic="false"></div>
 
+  <script src="app-helpers.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ DioxideAi is a desktop LLM chat client that automatically augments every prompt 
 - **Live streaming + cancel** – models stream tokens in real time, and the send button flips to a stop button for instant cancellation.
 - **Deep research mode** – optional multi-pass planning that gathers sources, logs progress, and inserts findings into your prompt.
 - **Thoughts panel** – shows model load, web search, context ingestion, and timing breakdowns.
-- **Automatic DuckDuckGo search** – every prompt gets fresh web snippets (no API key required).
+- **Automatic DuckDuckGo search** – fetches fresh web snippets when a prompt needs current information. Disable it in Settings for fully local replies.
 - **Attachment intelligence** – drop `.txt/.md/.json/...` files with per-file and per-request limits plus truncation warnings.
 - **Flexible endpoints** – point at local Ollama or OpenAI-compatible hosts (llama.cpp, LM Studio, etc.).
 - **Themes + layout** – neon dark terminal look that tracks the OS or locks to light/dark, plus collapsible sidebar.
@@ -37,11 +37,11 @@ The dev script launches Electron with hot reload. Keep the Ollama daemon running
 
 1. Start the app and ensure a model is selected in the header picker (models are fetched from `/api/tags` on the configured host, or `/v1/models` when the ChatGPT-compatible toggle is enabled for llama.cpp/LM Studio endpoints).
 2. Compose a prompt (drag files into the composer or use **Attach file**) and press **Send**.
-3. The main process always gathers fresh web snippets for the prompt, streams the response from Ollama, and updates the Thoughts panel as context arrives.
+3. If web search is enabled and the prompt needs current information, the app gathers DuckDuckGo snippets, streams the response, and updates the Thoughts panel as context arrives.
 4. Use the **Stop** button to cancel long generations, open Thoughts to inspect retrieved snippets, reasoning, and timing, and toggle **Hide Chats** when you need a distraction-free workspace.
 5. Switch endpoints or refresh the model list from Settings without restarting. Press **Cmd/Ctrl + N** anywhere to create a new chat instantly.
 
-Chats auto-save and reload on launch. Attachment limits are enforced (4 files, 512 KB each, 1 MB total).
+Chats auto-save and reload on launch, including canceled or failed prompts. Attachments are sent with the next prompt only (1 file, 512 KB, 1 MB total).
 
 ## Settings
 

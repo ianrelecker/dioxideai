@@ -1,9 +1,10 @@
 {
   "name": "dioxideai",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "MacOS GUI for Ollama and ChatGPT API local endpoints",
   "main": "main.js",
   "scripts": {
+    "test": "node --test",
     "start": "electron .",
     "dev": "electron .",
     "dist": "electron-builder --mac dmg",
@@ -38,6 +39,7 @@
     "files": [
       "index.html",
       "main.js",
+      "app-helpers.js",
       "preload.js",
       "renderer.js",
       "styles.css",
